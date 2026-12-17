@@ -1,9 +1,12 @@
 //! voice-maker — AI voice maker CLI like ElevenLabs.
 //!
-//! Providers:
-//!   piper      Free, offline, local TTS (default). Needs `voice-maker setup` once.
-//!   sarvam     Sarvam AI Bulbul — Malayalam + Indian languages. Needs SARVAM_API_KEY.
-//!   elevenlabs ElevenLabs API. Needs ELEVENLABS_API_KEY.
+//! Providers (v2 free-provider aggregator):
+//!   auto       Default. Tries free-credit providers in order, rotates keys,
+//!              skips exhausted ones, and always falls back to Piper local
+//!              unlimited offline TTS so audio is always made.
+//!   sarvam     Sarvam AI Bulbul — Malayalam + Indian languages.
+//!   elevenlabs ElevenLabs API.
+//!   piper      Free, offline, local TTS. Needs `voice-maker setup` once.
 //!
 //! No API keys in code. Keys come from environment variables only.
 
@@ -12,6 +15,7 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const PIPER_URL: &str =
     "https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz";
@@ -29,6 +33,11 @@ fn main() {
             print_voices();
             Ok(())
         }
+        "providers" => {
+            print_providers();
+            Ok(())
+        }
+        "reset" => cmd_reset(),
         "setup" => cmd_setup(),
         "help" | "-h" | "--help" => {
             print_help();
@@ -44,36 +53,65 @@ fn main() {
 
 fn print_help() {
     println!(
-        "voice-maker — AI voice maker (like ElevenLabs, in Rust)\n\n\
-USAGE:\n  \
-voice-maker setup\n  \
-voice-maker voices\n  \
-voice-maker speak \"text\" -o out.wav [--provider piper|sarvam|elevenlabs] [--voice NAME] [--lang ml-IN] [--speed 1.0]\n\n\
-EXAMPLES:\n  \
-voice-maker speak \"Hello bro\" -o hello.wav\n  \
-voice-maker speak \"Hello bro\" -o hello.mp3\n  \
-SARVAM_API_KEY=... voice-maker speak \"നമസ്കാരം\" --provider sarvam --lang ml-IN --voice pooja -o mal.wav\n  \
-ELEVENLABS_API_KEY=... voice-maker speak \"Hello\" --provider elevenlabs -o hello.mp3\n\n\
-ENV:\n  \
-SARVAM_API_KEY       Sarvam AI key (Malayalam / Indian voices)\n  \
-ELEVENLABS_API_KEY   ElevenLabs key\n  \
-PIPER_BIN            path to piper binary (optional)\n  \
-PIPER_MODEL          path to piper .onnx voice model (optional)"
+        "voice-maker v2 — free-provider voice aggregator (Rust)
+
+\
+USAGE:
+  \
+voice-maker setup
+  \
+voice-maker providers
+  \
+voice-maker voices
+  \
+voice-maker reset
+  \
+voice-maker speak \"text\" -o out.wav [--provider auto|sarvam|elevenlabs|piper] [--voice NAME] [--lang ml-IN] [--speed 1.0]
+
+\
+AUTO (default): tries free-credit providers in order, rotates multiple keys,
+\
+skips exhausted keys (remembered 30 days in .voice-maker-state.json), and
+\
+always falls back to Piper local unlimited offline TTS.
+\
+Malayalam order: sarvam -> elevenlabs -> piper (English voice, warning).
+\
+English order:   elevenlabs -> sarvam -> piper.
+
+\
+EXAMPLES:
+  \
+voice-maker speak \"Hello bro\" -o hello.wav
+  \
+voice-maker speak \"നമസ്കാരം\" --lang ml-IN -o mal.wav
+  \
+voice-maker speak \"Hello\" --provider piper -o hello.mp3
+
+\
+ENV (comma-separated for multiple keys; single-key vars still work):
+  \
+SARVAM_API_KEYS / SARVAM_API_KEY           Sarvam keys (Malayalam / Indian)
+  \
+ELEVENLABS_API_KEYS / ELEVENLABS_API_KEY   ElevenLabs keys
+  \
+PIPER_BIN / PIPER_MODEL                    optional Piper paths"
     );
 }
 
 fn print_voices() {
     println!("Providers and voices:\n");
-    println!("piper (free, offline, default)");
+    println!("auto (default): sarvam/elevenlabs free credits first, piper local last — always makes audio\n");
+    println!("piper (free, offline, unlimited fallback)");
     println!("  en_US-lessac-medium   English (US), female — installed by `voice-maker setup`");
     println!("  More voices: https://github.com/rhasspy/piper/blob/master/VOICES.md");
     println!("  Put any .onnx + .onnx.json in ./models/ and pass --voice <file.onnx>\n");
-    println!("sarvam (needs SARVAM_API_KEY) — Malayalam + Indian languages, model bulbul:v3");
+    println!("sarvam (SARVAM_API_KEYS or SARVAM_API_KEY) — Malayalam + Indian languages, model bulbul:v3");
     println!("  Languages: ml-IN en-IN hi-IN ta-IN te-IN kn-IN bn-IN gu-IN mr-IN pa-IN od-IN");
     println!("  Speakers:  pooja shubh priya neha kavya ishita ritu roopa (female-leaning)");
     println!("             aditya rahul amit dev ratan varun kabir rohan (male-leaning)");
     println!("  Malayalam tip: --lang ml-IN --voice pooja  (or shubh)\n");
-    println!("elevenlabs (needs ELEVENLABS_API_KEY)");
+    println!("elevenlabs (ELEVENLABS_API_KEYS or ELEVENLABS_API_KEY)");
     println!("  --voice <voice_id>   default JBFqnCBsd6RMkjVDRZzb (George)");
     println!("  Find voice IDs in your ElevenLabs dashboard / API /v1/voices");
 }
@@ -90,9 +128,10 @@ struct Opts {
 fn parse_speak(args: &[String]) -> Result<Opts, String> {
     let mut text_parts: Vec<String> = Vec::new();
     let mut out: Option<PathBuf> = None;
-    let mut provider = "piper".to_string();
+    let mut provider = "auto".to_string();
     let mut voice: Option<String> = None;
-    let mut lang = "ml-IN".to_string();
+    let mut lang = "en-IN".to_string();
+    let mut lang_set = false;
     let mut speed = 1.0f64;
     let mut i = 0;
     while i < args.len() {
@@ -107,7 +146,7 @@ fn parse_speak(args: &[String]) -> Result<Opts, String> {
             "-o" | "--out" | "--output" => out = Some(PathBuf::from(next("-o")?)),
             "--provider" | "-p" => provider = next("--provider")?.to_lowercase(),
             "--voice" | "-v" => voice = Some(next("--voice")?),
-            "--lang" | "--language" => lang = next("--lang")?,
+            "--lang" | "--language" => { lang = next("--lang")?; lang_set = true; }
             "--speed" => {
                 speed = next("--speed")?
                     .parse()
@@ -127,7 +166,86 @@ fn parse_speak(args: &[String]) -> Result<Opts, String> {
         return Err("no text given. Example: voice-maker speak \"Hello bro\" -o hello.wav".into());
     }
     let out = out.unwrap_or_else(|| PathBuf::from("out.wav"));
+    if !lang_set && text.chars().any(|c| ('\u{0D00}'..='\u{0D7F}').contains(&c)) {
+        lang = "ml-IN".to_string();
+    }
     Ok(Opts { text, out, provider, voice, lang, speed })
+}
+
+enum Attempt {
+    Done,
+    Exhausted(String),
+    Failed(String),
+}
+
+fn provider_order(lang: &str) -> Vec<&'static str> {
+    if lang.to_lowercase().starts_with("en") {
+        vec!["elevenlabs", "sarvam", "piper"]
+    } else {
+        // Malayalam and other Indian languages: Sarvam first.
+        vec!["sarvam", "elevenlabs", "piper"]
+    }
+}
+
+fn keys_for(provider: &str) -> Vec<String> {
+    let (plural, single) = match provider {
+        "sarvam" => ("SARVAM_API_KEYS", "SARVAM_API_KEY"),
+        _ => ("ELEVENLABS_API_KEYS", "ELEVENLABS_API_KEY"),
+    };
+    let mut keys: Vec<String> = Vec::new();
+    if let Ok(v) = env::var(plural) {
+        for k in v.split(',') {
+            let k = k.trim();
+            if !k.is_empty() && !keys.iter().any(|x| x == k) {
+                keys.push(k.to_string());
+            }
+        }
+    }
+    if let Ok(v) = env::var(single) {
+        let v = v.trim();
+        if !v.is_empty() && !keys.iter().any(|x| x == v) {
+            keys.push(v.to_string());
+        }
+    }
+    keys
+}
+
+fn try_api_provider(o: &Opts, provider: &str) -> Attempt {
+    let keys = keys_for(provider);
+    if keys.is_empty() {
+        return Attempt::Failed(format!("{provider}: no API key set, skipping"));
+    }
+    let mut last = String::new();
+    for (i, key) in keys.iter().enumerate() {
+        if is_exhausted(provider, i) {
+            println!("{provider} key #{}: marked exhausted, skipping", i + 1);
+            continue;
+        }
+        let r = match provider {
+            "sarvam" => speak_sarvam(o, key),
+            _ => speak_elevenlabs(o, key),
+        };
+        match r {
+            Attempt::Done => {
+                println!("{provider} key #{}: success", i + 1);
+                return Attempt::Done;
+            }
+            Attempt::Exhausted(msg) => {
+                println!("{provider} key #{}: exhausted ({msg}), trying next", i + 1);
+                mark_exhausted(provider, i);
+                last = msg;
+            }
+            Attempt::Failed(msg) => {
+                println!("{provider} key #{}: failed ({msg}), trying next", i + 1);
+                last = msg;
+            }
+        }
+    }
+    if last.is_empty() {
+        Attempt::Exhausted(format!("{provider}: all keys exhausted"))
+    } else {
+        Attempt::Failed(format!("{provider}: {last}"))
+    }
 }
 
 fn cmd_speak(args: &[String]) -> Result<(), String> {
@@ -137,20 +255,152 @@ fn cmd_speak(args: &[String]) -> Result<(), String> {
             fs::create_dir_all(parent).map_err(|e| format!("cannot create output dir: {e}"))?;
         }
     }
-    match o.provider.as_str() {
-        "piper" | "local" => speak_piper(&o),
-        "sarvam" => speak_sarvam(&o),
-        "elevenlabs" | "eleven" => speak_elevenlabs(&o),
-        other => Err(format!(
-            "unknown provider '{other}'. Use piper, sarvam, or elevenlabs"
-        )),
-    }?;
+    let used: String = match o.provider.as_str() {
+        "piper" | "local" => {
+            speak_piper(&o)?;
+            "piper".into()
+        }
+        "sarvam" | "elevenlabs" | "eleven" => {
+            let p = if o.provider == "eleven" { "elevenlabs" } else { o.provider.as_str() };
+            match try_api_provider(&o, p) {
+                Attempt::Done => p.into(),
+                Attempt::Exhausted(m) | Attempt::Failed(m) => return Err(m),
+            }
+        }
+        "auto" => {
+            let mut used = String::new();
+            for p in provider_order(&o.lang) {
+                if p == "piper" {
+                    if !o.lang.to_lowercase().starts_with("en") {
+                        eprintln!("warning: free providers unavailable/exhausted; Piper fallback uses an English voice for {} text", o.lang);
+                    }
+                    println!("piper (local, unlimited): making audio");
+                    speak_piper(&o)?;
+                    used = "piper".into();
+                    break;
+                }
+                match try_api_provider(&o, p) {
+                    Attempt::Done => {
+                        used = p.into();
+                        break;
+                    }
+                    Attempt::Exhausted(m) | Attempt::Failed(m) => println!("{m}; trying alternative"),
+                }
+            }
+            used
+        }
+        other => return Err(format!("unknown provider '{other}'. Use auto, sarvam, elevenlabs, or piper")),
+    };
     let size = fs::metadata(&o.out).map(|m| m.len()).unwrap_or(0);
     if size == 0 {
         return Err(format!("output file {} is empty", o.out.display()));
     }
-    println!("Saved {} ({} bytes, provider: {})", o.out.display(), size, o.provider);
+    println!("Saved {} ({} bytes, provider: {})", o.out.display(), size, used);
     Ok(())
+}
+
+fn print_providers() {
+    println!("Auto order (Malayalam/Indian): sarvam -> elevenlabs -> piper (local unlimited)");
+    println!("Auto order (English):          elevenlabs -> sarvam -> piper (local unlimited)
+");
+    for p in ["sarvam", "elevenlabs"] {
+        let keys = keys_for(p);
+        let exhausted: Vec<String> = (0..keys.len())
+            .filter(|i| is_exhausted(p, *i))
+            .map(|i| format!("#{}", i + 1))
+            .collect();
+        println!(
+            "{p}: {} key(s) set{}",
+            keys.len(),
+            if exhausted.is_empty() {
+                String::new()
+            } else {
+                format!(", exhausted: {}", exhausted.join(", "))
+            }
+        );
+    }
+    let piper_ok = find_file("PIPER_BIN", "tools/piper/piper", Some("piper")).is_some();
+    println!("piper: local unlimited fallback ({})", if piper_ok { "installed" } else { "run: voice-maker setup" });
+    println!("
+Exhausted keys are remembered 30 days in .voice-maker-state.json. Clear with: voice-maker reset");
+}
+
+fn cmd_reset() -> Result<(), String> {
+    let path = state_path();
+    if path.exists() {
+        fs::remove_file(&path).map_err(|e| e.to_string())?;
+    }
+    println!("Exhausted-key state cleared. All keys will be tried again.");
+    Ok(())
+}
+
+// ---------- exhausted-key state (gitignored, no secrets) ----------
+
+fn state_path() -> PathBuf {
+    PathBuf::from(".voice-maker-state.json")
+}
+
+fn today_days() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_secs() / 86400) as i64)
+        .unwrap_or(0)
+}
+
+/// State format: {"exhausted":{"sarvam:0":20600}} — provider:key-index -> day.
+fn load_state() -> Vec<(String, i64)> {
+    let text = fs::read_to_string(state_path()).unwrap_or_default();
+    let mut out = Vec::new();
+    let today = today_days();
+    for part in text.split('"') {
+        if let Some((prov, idx)) = part.split_once(':') {
+            if (prov == "sarvam" || prov == "elevenlabs") && idx.parse::<usize>().is_ok() {
+                // day number follows after the closing quote and colon
+                if let Some(pos) = text.find(&format!("\"{part}\"")) {
+                    let rest = &text[pos + part.len() + 2..];
+                    let num: String = rest.chars().skip_while(|c| !c.is_ascii_digit() && *c != '-')
+                        .take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+                    if let Ok(day) = num.parse::<i64>() {
+                        if today - day < 30 {
+                            out.push((part.to_string(), day));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn save_state(entries: &[(String, i64)]) {
+    let body: Vec<String> = entries.iter().map(|(k, d)| format!("\"{k}\":{d}")).collect();
+    let _ = fs::write(state_path(), format!("{{\"exhausted\":{{{}}}}}", body.join(",")));
+}
+
+fn is_exhausted(provider: &str, idx: usize) -> bool {
+    load_state().iter().any(|(k, _)| k == &format!("{provider}:{idx}"))
+}
+
+fn mark_exhausted(provider: &str, idx: usize) {
+    let mut entries = load_state();
+    let key = format!("{provider}:{idx}");
+    entries.retain(|(k, _)| k != &key);
+    entries.push((key, today_days()));
+    save_state(&entries);
+}
+
+fn classify(status: u32, body: &[u8]) -> Option<Attempt> {
+    let text = String::from_utf8_lossy(body).to_lowercase();
+    let quota = status == 402 || status == 429
+        || ["quota", "credit", "insufficient", "rate limit", "rate_limit", "exhausted", "limit exceeded"]
+            .iter().any(|w| text.contains(w));
+    if quota {
+        Some(Attempt::Exhausted(format!("HTTP {status} quota/rate limit")))
+    } else if status >= 400 {
+        Some(Attempt::Failed(format!("HTTP {status}: {}", truncate(&String::from_utf8_lossy(body), 200))))
+    } else {
+        None
+    }
 }
 
 // ---------- Piper (free, offline) ----------
@@ -270,13 +520,7 @@ fn cmd_setup() -> Result<(), String> {
 
 // ---------- Sarvam (Malayalam / Indian) ----------
 
-fn speak_sarvam(o: &Opts) -> Result<(), String> {
-    let key = env::var("SARVAM_API_KEY").map_err(|_| {
-        "SARVAM_API_KEY is not set. Get a key at dashboard.sarvam.ai, then:\n  \
-         export SARVAM_API_KEY=your_key\n  \
-         voice-maker speak \"നമസ്കാരം\" --provider sarvam --lang ml-IN -o mal.wav"
-            .to_string()
-    })?;
+fn speak_sarvam(o: &Opts, key: &str) -> Attempt {
     let speaker = o.voice.clone().unwrap_or_else(|| "pooja".to_string());
     // bulbul:v3 request. language_code is the current field; target_language_code
     // is included too for older API versions that still expect it.
@@ -288,50 +532,65 @@ fn speak_sarvam(o: &Opts) -> Result<(), String> {
         json_str(&speaker),
         o.speed
     );
-    let resp = curl_post(
+    let (status, resp) = match curl_post_status(
         "https://api.sarvam.ai/text-to-speech",
-        &[("api-subscription-key", &key), ("Content-Type", "application/json")],
+        &[("api-subscription-key", key), ("Content-Type", "application/json")],
         &body,
-    )?;
+    ) {
+        Ok(v) => v,
+        Err(e) => return Attempt::Failed(e),
+    };
+    if let Some(a) = classify(status, &resp) {
+        return a;
+    }
     let text = String::from_utf8_lossy(&resp);
-    let b64 = extract_first_json_string(&text, "audios").ok_or_else(|| {
-        format!("Sarvam API error / unexpected response: {}", truncate(&text, 400))
-    })?;
-    let wav = base64_decode(&b64).ok_or("Sarvam returned invalid base64 audio")?;
-    write_audio(&wav, &o.out, "wav")
+    let b64 = match extract_first_json_string(&text, "audios") {
+        Some(v) => v,
+        None => return Attempt::Failed(format!("Sarvam unexpected response: {}", truncate(&text, 300))),
+    };
+    let wav = match base64_decode(&b64) {
+        Some(v) => v,
+        None => return Attempt::Failed("Sarvam returned invalid base64 audio".into()),
+    };
+    match write_audio(&wav, &o.out, "wav") {
+        Ok(()) => Attempt::Done,
+        Err(e) => Attempt::Failed(e),
+    }
 }
 
 // ---------- ElevenLabs ----------
 
-fn speak_elevenlabs(o: &Opts) -> Result<(), String> {
-    let key = env::var("ELEVENLABS_API_KEY").map_err(|_| {
-        "ELEVENLABS_API_KEY is not set. Get a key at elevenlabs.io, then:\n  \
-         export ELEVENLABS_API_KEY=your_key\n  \
-         voice-maker speak \"Hello\" --provider elevenlabs -o hello.mp3"
-            .to_string()
-    })?;
-    let voice_id = o
-        .voice
-        .clone()
-        .unwrap_or_else(|| "JBFqnCBsd6RMkjVDRZzb".to_string());
+fn speak_elevenlabs(o: &Opts, key: &str) -> Attempt {
+    let voice_id = match &o.voice {
+        Some(v) if v.len() >= 15 && v.chars().all(|c| c.is_ascii_alphanumeric()) => v.clone(),
+        _ => "JBFqnCBsd6RMkjVDRZzb".to_string(),
+    };
     let url = format!("https://api.elevenlabs.io/v1/text-to-speech/{voice_id}");
     let body = format!(
         "{{\"text\":{},\"model_id\":\"eleven_multilingual_v2\"}}",
         json_str(&o.text)
     );
-    let resp = curl_post(
+    let (status, resp) = match curl_post_status(
         &url,
-        &[("xi-api-key", &key), ("Content-Type", "application/json")],
+        &[("xi-api-key", key), ("Content-Type", "application/json")],
         &body,
-    )?;
-    // ElevenLabs returns raw mp3 bytes on success, JSON on error.
+    ) {
+        Ok(v) => v,
+        Err(e) => return Attempt::Failed(e),
+    };
+    if let Some(a) = classify(status, &resp) {
+        return a;
+    }
     if resp.starts_with(b"{") {
-        return Err(format!(
+        return Attempt::Failed(format!(
             "ElevenLabs API error: {}",
-            truncate(&String::from_utf8_lossy(&resp), 400)
+            truncate(&String::from_utf8_lossy(&resp), 300)
         ));
     }
-    write_audio(&resp, &o.out, "mp3")
+    match write_audio(&resp, &o.out, "mp3") {
+        Ok(()) => Attempt::Done,
+        Err(e) => Attempt::Failed(e),
+    }
 }
 
 // ---------- helpers ----------
@@ -367,9 +626,9 @@ fn convert_with_ffmpeg(input: &Path, out: &Path) -> Result<(), String> {
     }
 }
 
-fn curl_post(url: &str, headers: &[(&str, &str)], body: &str) -> Result<Vec<u8>, String> {
+fn curl_post_status(url: &str, headers: &[(&str, &str)], body: &str) -> Result<(u32, Vec<u8>), String> {
     let mut cmd = Command::new("curl");
-    cmd.args(["-sS", "--fail-with-body", "-X", "POST", url]);
+    cmd.args(["-sS", "--connect-timeout", "10", "--max-time", "45", "-w", "\n__VM_STATUS__%{http_code}", "-X", "POST", url]);
     for (k, v) in headers {
         cmd.arg("-H").arg(format!("{k}: {v}"));
     }
@@ -388,13 +647,20 @@ fn curl_post(url: &str, headers: &[(&str, &str)], body: &str) -> Result<Vec<u8>,
         .write_all(body.as_bytes())
         .map_err(|e| e.to_string())?;
     let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if output.stdout.is_empty() && !output.status.success() {
+    let raw = output.stdout;
+    let marker = b"\n__VM_STATUS__";
+    if let Some(pos) = raw.windows(marker.len()).rposition(|w| w == marker) {
+        let status: u32 = String::from_utf8_lossy(&raw[pos + marker.len()..])
+            .trim().parse().unwrap_or(0);
+        return Ok((status, raw[..pos].to_vec()));
+    }
+    if raw.is_empty() && !output.status.success() {
         return Err(format!(
             "request failed: {}",
             String::from_utf8_lossy(&output.stderr).trim()
         ));
     }
-    Ok(output.stdout)
+    Ok((200, raw))
 }
 
 fn run(prog: &str, args: &[&str]) -> Result<(), String> {

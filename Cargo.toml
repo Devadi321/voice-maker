@@ -1,6 +1,6 @@
 [package]
 name = "voice-maker"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 description = "AI voice maker CLI like ElevenLabs: free local Piper TTS, plus Sarvam (Malayalam/Indian) and ElevenLabs via API keys"
 license = "MIT"

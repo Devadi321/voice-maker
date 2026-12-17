@@ -1,16 +1,32 @@
-# voice-maker 🎙️
+# voice-maker 🎙️ v2 — free-provider aggregator
 
 AI voice maker CLI like ElevenLabs, written in Rust. Type text, get a voice file.
 
-Three providers:
+**v2 idea: take everything free, and if one finishes, find another alternative.**
+Default provider is `auto`: it tries free-credit providers in order, rotates
+multiple keys, skips exhausted ones, and always falls back to Piper local
+unlimited offline TTS — so it always makes audio.
 
-| Provider | Cost | Languages | Needs |
+| Order | Malayalam / Indian | English |
+|---|---|---|
+| 1 | **sarvam** (free credits) | **elevenlabs** (free credits) |
+| 2 | **elevenlabs** | **sarvam** |
+| 3 | **piper** local unlimited (English voice, warning shown) | **piper** local unlimited |
+
+## Free credits table
+
+| Provider | Free offer | Signup | Env var |
 |---|---|---|---|
-| **piper** (default) | Free, offline | English + many Piper voices | one-time `setup` download |
-| **sarvam** | API credits | **Malayalam** + Indian languages | `SARVAM_API_KEY` |
-| **elevenlabs** | API credits | Many, very natural | `ELEVENLABS_API_KEY` |
+| **Sarvam AI** | ₹100 free credits on signup, Malayalam included | https://www.sarvam.ai/try/tts-api (dashboard.sarvam.ai) | `SARVAM_API_KEYS` |
+| **ElevenLabs** | 10,000 credits/month free plan (~10 min voice, non-commercial) | https://elevenlabs.io | `ELEVENLABS_API_KEYS` |
+| **Gnani AI** | 500 free TTS minutes claimed, Malayalam voices — manual source, not integrated yet (no verified API key flow tested) | https://www.gnani.ai/text-to-speech/malayalam | — |
+| **Piper** | Unlimited, offline, forever | `voice-maker setup` | — |
 
-No API keys in code. Keys come from environment variables only.
+Manual free sources (not integrated — no captcha bypass, no fake accounts,
+no scraping against terms): Gnani above, and Microsoft Edge read-aloud /
+`edge-tts` on your own machine (blocked from some networks; Malayalam voice
+`ml-IN-SobhanaNeural` exists there). If a provider gives you an API key,
+add it as an env var below and `auto` will use it.
 
 ## Install
 
@@ -18,64 +34,81 @@ No API keys in code. Keys come from environment variables only.
 git clone https://github.com/Devadi321/voice-maker
 cd voice-maker
 cargo build --release
-./target/release/voice-maker setup   # downloads Piper + English voice (~90 MB total)
+./target/release/voice-maker setup   # downloads Piper + English voice (~90 MB)
 ```
-
-`setup` puts the Piper engine in `./tools/` and the voice model in `./models/`
-(both gitignored). Needs `curl` and `tar`. MP3 output also needs `ffmpeg`.
 
 ## Usage
 
 ```bash
-# Free local voice (English)
-voice-maker speak "Hello bro, this is your Rust voice maker." -o hello.wav
-voice-maker speak "Hello bro" -o hello.mp3
-voice-maker speak "Slow down" -o slow.wav --speed 0.8
+# Auto (default): free providers first, Piper last. Always makes audio.
+voice-maker speak "Hello bro, auto mode finds a free voice." -o hello.wav
+voice-maker speak "നമസ്കാരം, സുഖമാണോ?" --lang ml-IN -o mal.wav
+# Malayalam script is auto-detected even without --lang.
 
-# List providers and voices
+# See provider order, key counts, exhausted status (never prints keys)
+voice-maker providers
+
+# Clear exhausted-key memory (auto-resets after 30 days anyway)
+voice-maker reset
+
+# Force one provider
+voice-maker speak "Hello" --provider piper -o hello.mp3
+voice-maker speak "നമസ്കാരം" --provider sarvam --lang ml-IN --voice pooja -o mal.wav
+
 voice-maker voices
-
-# Malayalam / Indian voices via Sarvam AI (Bulbul)
-export SARVAM_API_KEY=your_key        # from dashboard.sarvam.ai
-voice-maker speak "നമസ്കാരം, സുഖമാണോ?" --provider sarvam --lang ml-IN --voice pooja -o mal.wav
-voice-maker speak "नमस्ते" --provider sarvam --lang hi-IN --voice shubh -o hindi.wav
-
-# ElevenLabs
-export ELEVENLABS_API_KEY=your_key    # from elevenlabs.io
-voice-maker speak "Hello, this is ElevenLabs." --provider elevenlabs -o hello.mp3
-voice-maker speak "Hello" --provider elevenlabs --voice <voice_id> -o hello.mp3
 ```
+
+## Adding keys (multiple keys rotate automatically)
+
+```bash
+export SARVAM_API_KEYS=key1,key2,key3
+export ELEVENLABS_API_KEYS=key1,key2
+# Single-key vars still work:
+export SARVAM_API_KEY=key1
+export ELEVENLABS_API_KEY=key1
+```
+
+No keys in code, ever. Keys are never printed — logs show only provider and
+key number (`sarvam key #2: exhausted, trying next`).
+
+## How fallback works
+
+1. `auto` picks the order by language (table above).
+2. For each provider it tries every key in order, skipping keys marked
+   exhausted.
+3. HTTP 402/429 or quota/credit/rate-limit errors mark that key exhausted in
+   `.voice-maker-state.json` (gitignored, contains no secrets — only
+   `provider:index` and a day number). Marks auto-expire after 30 days, or
+   clear them anytime with `voice-maker reset`.
+4. Other failures (bad key, network, timeout — 45s max per call) move to the
+   next key/provider.
+5. Piper local runs last, unlimited and offline, so a file is always made.
+   For Malayalam text Piper uses its English voice and prints a warning —
+   add a Sarvam key for real Malayalam.
 
 ## Voices
 
-- **Piper:** default `en_US-lessac-medium` (English US female). More voices at
-  https://github.com/rhasspy/piper/blob/master/VOICES.md — download any
-  `.onnx` + `.onnx.json` into `./models/` and pass `--voice <file.onnx>`.
-  Piper has no good Malayalam voice; use Sarvam for Malayalam.
-- **Sarvam (bulbul:v3):** languages `ml-IN en-IN hi-IN ta-IN te-IN kn-IN bn-IN
-  gu-IN mr-IN pa-IN od-IN`. Speakers include `pooja shubh priya neha kavya
-  ishita aditya rahul amit dev ratan varun`. For Malayalam try `--voice pooja`
-  or `--voice shubh`.
-- **ElevenLabs:** `--voice` is a voice ID from your ElevenLabs dashboard.
-  Default is George (`JBFqnCBsd6RMkjVDRZzb`).
+- **Piper:** default `en_US-lessac-medium`. More voices at
+  https://github.com/rhasspy/piper/blob/master/VOICES.md — put any
+  `.onnx` + `.onnx.json` in `./models/` and pass `--voice <file.onnx>`.
+- **Sarvam (bulbul:v3):** languages `ml-IN en-IN hi-IN ta-IN te-IN kn-IN
+  bn-IN gu-IN mr-IN pa-IN od-IN`; speakers include `pooja shubh priya
+  aditya rahul`. Malayalam: `--voice pooja` or `--voice shubh`.
+- **ElevenLabs:** `--voice` is a voice ID from your dashboard
+  (default George). Speaker names like `pooja` are ignored there.
 
 ## Environment variables
 
 | Variable | Use |
 |---|---|
-| `SARVAM_API_KEY` | Sarvam provider key |
-| `ELEVENLABS_API_KEY` | ElevenLabs provider key |
-| `PIPER_BIN` | custom path to piper binary |
-| `PIPER_MODEL` | custom path to piper `.onnx` model |
+| `SARVAM_API_KEYS` / `SARVAM_API_KEY` | Sarvam key(s), comma-separated |
+| `ELEVENLABS_API_KEYS` / `ELEVENLABS_API_KEY` | ElevenLabs key(s) |
+| `PIPER_BIN` / `PIPER_MODEL` | optional Piper paths |
 
-## How it works
-
-- Piper runs fully offline on your machine — free forever, no key, no internet
-  after setup.
-- Sarvam and ElevenLabs are called over HTTPS with `curl` under the hood;
-  the returned audio is saved (and converted with `ffmpeg` if you ask for a
-  different extension than the provider returns).
+Needs `curl` for API providers, `ffmpeg` for MP3 conversion.
 
 ## License
 
 MIT. Piper and its voices have their own licenses (see rhasspy/piper).
+Use free credits within each provider's terms (e.g. ElevenLabs free plan is
+non-commercial).

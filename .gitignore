@@ -6,3 +6,4 @@
 *.onnx
 *.onnx.json
 .env
+.voice-maker-state.json
